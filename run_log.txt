@@ -1,0 +1,17 @@
+[main] No ANTHROPIC_API_KEY found in environment -- running in OFFLINE DEMO MODE with a scripted fake client (see fake_client.py). Set ANTHROPIC_API_KEY to use the real model.
+
+=== Agent run log ===
+[iter 1] CALL get_company_overview({'company_name': 'Notion'}) -> {"company_name": "Notion", "industry": "productivity software", "overview": "Notion is an all-in-one workspace application that combines notes, docs, wikis, project boards, and databases into a single collaborative canvas. It targets both individuals and teams looking to replace a patchwork of separate productivity tools."}
+[iter 2] CALL get_financial_metrics({'company_name': 'Nozzqxn'}) -> {"error": "No financial data found for 'Nozzqxn'.", "known_companies": ["Notion", "Figma", "Stripe", "Ramp", "Airtable"]}
+[iter 3] CALL get_financial_metrics({'company_name': 'Notion'}) -> {"company_name": "Notion", "revenue_usd": 400000000, "yoy_growth_pct": 40, "funding_stage": "Series C", "last_valuation_usd": 10000000000}
+[iter 4] CALL search_competitors({'industry': 'productivity software'}) -> {"industry": "productivity software", "competitors": ["Airtable", "ClickUp", "Coda", "Asana", "Monday.com"]}
+[iter 5] Final answer produced (no further tool calls).
+
+=== Run stats ===
+Iterations:    5
+Tool calls:    4
+Input tokens:  2480
+Output tokens: 580
+Est. cost:     $0.0000 (offline demo mode, no real API tokens billed)
+
+Report written to report.md
