@@ -1,29 +1,14 @@
 """
 fake_client.py
 ---------------
-A minimal stand-in for `anthropic.Anthropic()` that mimics the shape of
-`client.messages.create(...)` responses (`.content` blocks, `.usage`) closely
-enough that `agent.py` doesn't need to know whether it's talking to the real
-API or this stub.
+Legacy Anthropic-shaped offline stub retained for reference. The active
+provider-agnostic offline backend is `FakeProvider` in `providers.py`.
 
-WHY THIS EXISTS: this sandbox has no ANTHROPIC_API_KEY configured, so this
-file lets the full agent loop (tool dispatch, error handling, loop guards,
-self-correction, cost accounting) run end-to-end offline to produce a real,
-reproducible sample report.md for the deliverable.
-
-To run against the real model instead, just do:
-
-    import anthropic
-    client = anthropic.Anthropic()   # reads ANTHROPIC_API_KEY from env
-
-and pass that into InsightAgent -- no other code changes needed, since this
-fake implements the same `.messages.create(...) -> response.content / .usage`
-interface. `main.py` already switches automatically based on whether
-ANTHROPIC_API_KEY is set.
-
-The scripted behavior below deliberately makes ONE bad tool call (a
-misspelled company name) so the generated sample report.md also
-demonstrates the self-correction bonus requirement.
+IMPORTANT — SCRIPTED DEMO BEHAVIOR:
+The tool sequence, misspelled company lookup, and "self-correction" in this
+class are **SCRIPTED** (deterministic Python branches in `_respond`), NOT
+autonomous LLM reasoning. It deliberately emits one bad `get_financial_metrics`
+call so offline runs exercise error-handling plumbing.
 """
 
 import json
@@ -39,14 +24,17 @@ class _Messages:
     def __init__(self, outer):
         self._outer = outer
 
-    def create(self, model, max_tokens, system, tools, messages):
-        return self._outer._respond(messages)
+    def create(self, model, max_tokens, system, messages, tools=None):
+        return self._outer._respond(messages, tools=tools)
 
 
 class FakeAnthropicClient:
-    """Offline stand-in for anthropic.Anthropic(), scripted to demonstrate
-    a realistic (non-hardcoded-order-looking) agentic tool-use trace,
-    including one self-corrected error."""
+    """Offline stand-in for anthropic.Anthropic().
+
+    Note: all tool selections and the single typo/self-correction turn below
+    are SCRIPTED in Python to exercise the agent's error-recovery plumbing;
+    they do not represent real LLM reasoning.
+    """
 
     def __init__(self):
         self.messages = _Messages(self)
@@ -101,9 +89,14 @@ class FakeAnthropicClient:
 
     # -- scripted turns ------------------------------------------------
 
-    def _respond(self, messages):
+    def _respond(self, messages, tools=None):
         self._step += 1
         objective = messages[0]["content"] if isinstance(messages[0]["content"], str) else ""
+
+        # If called without tools (iteration-cap fallback), synthesize from gathered text.
+        if not tools:
+            return self._respond_no_tools(objective)
+
         results_so_far = self._gather_all_results(messages)
         last_result = self._last_tool_result(messages)
 
@@ -116,26 +109,25 @@ class FakeAnthropicClient:
                 name="get_company_overview",
                 input={"company_name": company},
             )
-            return SimpleNamespace(content=[block], usage=self._usage(410, 55))
+            return SimpleNamespace(content=[block], stop_reason="tool_use", usage=self._usage(410, 55))
 
         industry = results_so_far["get_company_overview"].get("industry")
         canonical = results_so_far["get_company_overview"].get("company_name", self._company_guess)
         self._industry = industry
 
-        # Step 2: deliberately mis-typed financial lookup, once, to
-        # demonstrate self-correction when the tool returns an error.
+        # Step 2: SCRIPTED mis-typed financial lookup, once, to exercise
+        # `is_error` / recovery plumbing when the tool returns an error.
         if "get_financial_metrics" not in results_so_far and not self._misspelled_once:
             self._misspelled_once = True
-            # Deliberately garble the name enough to miss the fuzzy-match
-            # threshold in tools.py, so the tool returns a genuine error
-            # for the agent to self-correct from.
-            typo = canonical[:2] + "zzqx" + canonical[-1:]
+            # Garble the name well below tools._fuzzy_lookup's 0.5 cutoff so
+            # short names (e.g. Figma, Ramp) also reliably fail and trigger retry.
+            typo = f"zzqx_{canonical[:1].lower()}_invalid"
             block = _block(
                 type="tool_use", id="call_2a",
                 name="get_financial_metrics",
                 input={"company_name": typo},
             )
-            return SimpleNamespace(content=[block], usage=self._usage(480, 60))
+            return SimpleNamespace(content=[block], stop_reason="tool_use", usage=self._usage(480, 60))
 
         # Step 2b: last call errored -> self-correct using the canonical name.
         if last_result and "error" in last_result and "get_financial_metrics" not in results_so_far:
@@ -144,7 +136,7 @@ class FakeAnthropicClient:
                 name="get_financial_metrics",
                 input={"company_name": canonical},
             )
-            return SimpleNamespace(content=[block], usage=self._usage(520, 60))
+            return SimpleNamespace(content=[block], stop_reason="tool_use", usage=self._usage(520, 60))
 
         # Step 3: now that we know the industry, check competitors.
         if "search_competitors" not in results_so_far:
@@ -153,7 +145,7 @@ class FakeAnthropicClient:
                 name="search_competitors",
                 input={"industry": industry},
             )
-            return SimpleNamespace(content=[block], usage=self._usage(470, 55))
+            return SimpleNamespace(content=[block], stop_reason="tool_use", usage=self._usage(470, 55))
 
         # Step 4: all data gathered -> synthesize final report, no more tool calls.
         overview = results_so_far["get_company_overview"]
@@ -188,11 +180,29 @@ The market is moderately fragmented with several well-funded incumbents, which \
 creates ongoing pricing and feature-parity pressure but also validates strong \
 category demand.
 
-## Overall Investment Risk Rating (Low / Medium / High, with justification)
+## Investment Recommendation
 
-**{risk}** -- based on {growth}% YoY growth, an established {fin['funding_stage']} \
+- **Overall Risk Rating:** **{risk}**
+- **Justification:** Based on {growth}% YoY growth, an established {fin['funding_stage']} \
 funding position, and a competitive-but-not-saturated market ({len(comp['competitors'])} \
 notable rivals identified).
 """
         block = _block(type="text", text=report)
-        return SimpleNamespace(content=[block], usage=self._usage(600, 350))
+        return SimpleNamespace(content=[block], stop_reason="end_turn", usage=self._usage(600, 350))
+
+    def _respond_no_tools(self, fallback_prompt: str):
+        """Synthesize a partial report when invoked without tools after MAX_ITERATIONS."""
+        report = (
+            "## Executive Summary\n\n"
+            "Partial research completed before reaching the maximum reasoning step limit.\n\n"
+            "## Financial Health Analysis\n\n"
+            "Available findings were constrained by incomplete tool execution.\n\n"
+            "## Competitive Landscape & Risks\n\n"
+            "See gathered tool outputs below for any partial competitor or industry data.\n\n"
+            "## Investment Recommendation\n\n"
+            "- **Overall Risk Rating:** **High** (incomplete due diligence)\n"
+            "- **Missing Information:** Full verified tool outputs could not be completed within the iteration cap.\n\n"
+            f"### Gathered Context\n\n{fallback_prompt}"
+        )
+        block = _block(type="text", text=report)
+        return SimpleNamespace(content=[block], stop_reason="end_turn", usage=self._usage(300, 180))
