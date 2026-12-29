@@ -4,56 +4,113 @@ main.py
 Entry point. Usage:
 
     python main.py "Run a comprehensive investment risk report on Notion."
+    python main.py --provider groq "Run a comprehensive investment risk report on Notion."
+    python main.py --provider groq --live-data "Run a comprehensive investment risk report on Notion."
 
-If ANTHROPIC_API_KEY is set in the environment, this uses the real Claude
-model via the anthropic SDK. If not set, it automatically falls back to the
-offline scripted FakeAnthropicClient (see fake_client.py) so the whole
-pipeline can still be demoed/tested without an API key.
+When no LLM provider is configured, defaults to FakeProvider (offline).
+Data tools ALWAYS default to MockDataSource (even if TAVILY_API_KEY is set);
+live Tavily search is used ONLY when --live-data is passed.
 """
 
+import argparse
 import os
 import sys
 
+
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 from agent import InsightAgent
+from providers import LLMProvider, ProviderAuthError, ProviderError, build_provider
+from tools import get_data_mode, load_dotenv_if_present, set_live_data_mode
 
 
 DEFAULT_OBJECTIVE = "Run a comprehensive investment risk report on Notion."
 
 
-def build_client():
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
-    if api_key:
-        import anthropic
-        return anthropic.Anthropic(api_key=api_key), "claude-sonnet-4-6", False
-    else:
-        from fake_client import FakeAnthropicClient
-        print(
-            "[main] No ANTHROPIC_API_KEY found in environment -- running in "
-            "OFFLINE DEMO MODE with a scripted fake client (see fake_client.py). "
-            "Set ANTHROPIC_API_KEY to use the real model.\n"
-        )
-        return FakeAnthropicClient(), "fake-demo-model", True
+def format_mode_banner(provider: LLMProvider, data_mode: str, model_override: str | None = None) -> str:
+    """Return an explicit, non-misleading mode label covering both LLM and DATA."""
+    data_label = "LIVE DATA (Tavily)" if data_mode == "LIVE" else "MOCK DATA"
+    model_name = model_override or provider.model
+    return f"LLM: {provider.provider_name}/{model_name} | DATA: {data_label}"
 
 
 def main():
-    objective = " ".join(sys.argv[1:]).strip() or DEFAULT_OBJECTIVE
-    client, model, is_fake = build_client()
+    _configure_utf8_stdio()
+    load_dotenv_if_present()
+
+    parser = argparse.ArgumentParser(description="InsightAgent - Autonomous VC Market Research")
+    parser.add_argument("objective", nargs="*", help="Research objective (default: Notion risk report)")
+    parser.add_argument(
+        "--provider",
+        default=None,
+        help="LLM provider: fake, groq, gemini, ollama, openrouter, openai_compat, anthropic",
+    )
+    parser.add_argument("--model", default=None, help="Model name (overrides INSIGHT_MODEL)")
+    parser.add_argument(
+        "--live-data",
+        action="store_true",
+        help="Enable Tavily LIVE DATA mode (requires TAVILY_API_KEY; default is MOCK DATA)",
+    )
+    args = parser.parse_args()
+
+    set_live_data_mode(args.live_data)
+    if args.live_data and not os.environ.get("TAVILY_API_KEY", "").strip():
+        print(
+            "ERROR: --live-data requires TAVILY_API_KEY to be set in the environment or .env.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    objective = " ".join(args.objective).strip() or DEFAULT_OBJECTIVE
+
+    try:
+        provider = build_provider(provider_name=args.provider, model=args.model)
+    except (ProviderAuthError, ProviderError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    data_mode = get_data_mode()
+    mode_banner = format_mode_banner(provider, data_mode)
+
+    if provider.provider_name == "fake":
+        print(
+            "[main] No live LLM provider configured -- running with scripted "
+            "FakeProvider (see providers.py). Set INSIGHT_PROVIDER to use a live model.\n"
+        )
 
     print("=" * 60)
     print("InsightAgent - Autonomous Market Research")
     print("=" * 60)
+    print(f"Mode      : {mode_banner}")
     print(f"Objective : {objective}")
     print("Status    : Initializing agent...\n")
 
-    agent = InsightAgent(client=client, model=model)
+    agent = InsightAgent(provider=provider)
 
     print("Planning research strategy...")
     print("Executing autonomous reasoning loop...\n")
 
-    report_text, stats = agent.run(objective)
+    try:
+        report_text, stats = agent.run(objective)
+    except (ProviderAuthError, ProviderError) as exc:
+        if getattr(exc, "trace", None):
+            print("\n=== Agent Execution Log ===", file=sys.stderr)
+            for line in exc.trace:
+                print(line, file=sys.stderr)
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    final_banner = format_mode_banner(provider, data_mode, model_override=stats.model_used)
 
     with open("report.md", "w", encoding="utf-8") as f:
         f.write("# Investment Risk Report\n\n")
+        f.write(f"**{final_banner}**\n\n")
+        if data_mode == "MOCK":
+            f.write("> **Warning: figures are fictional sample data.**\n\n")
         f.write(f"**Objective:** {objective}\n\n")
         f.write("---\n\n")
         f.write(report_text)
@@ -65,19 +122,27 @@ def main():
         print(line)
 
     print("\n=== Execution Summary ===")
-    print(f"Iterations     : {stats.iterations}")
-    print(f"Tool Calls     : {stats.tool_calls}")
-    print(f"Input Tokens   : {stats.input_tokens}")
-    print(f"Output Tokens  : {stats.output_tokens}")
+    print(f"Mode              : {final_banner}")
+    print(f"Final Model       : {stats.model_used or provider.model}")
+    print(f"Iterations        : {stats.iterations}")
+    print(f"Tool Calls        : {stats.tool_calls}")
+    print(f"Blocked Calls     : {stats.blocked_calls}")
+    print(f"Truncated Results : {stats.truncated_results}")
+    print(f"Chars Saved       : {stats.total_chars_saved}")
+    print(f"Input Tokens      : {stats.input_tokens}")
+    print(f"Output Tokens     : {stats.output_tokens}")
 
-    if not is_fake:
-        print(f"Estimated Cost : ${stats.cost_usd(model):.4f}")
+    if provider.provider_name == "fake":
+        print("Estimated Cost    : $0.00 (Offline Demo Mode)")
+    elif provider.is_free:
+        print("Estimated Cost    : $0.00 (free tier)")
     else:
-        print("Estimated Cost : $0.0000 (Offline Demo Mode)")
+        print(f"Estimated Cost    : ${stats.cost_usd(provider):.4f}")
 
     print("\n" + "=" * 60)
     print("✓ Investment report generated successfully")
     print("✓ Saved to report.md")
+    print(f"✓ {final_banner}")
     print("=" * 60)
 
 
